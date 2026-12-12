@@ -19,18 +19,19 @@ using namespace geode::prelude;
 
 STATIC_BOOL_SETTING(saveLLM, save-llm);
 
-void saveDictToFile(std::shared_ptr<DS_Dictionary> dict, std::string filename, geode::Function<void()> callback) {
+void saveDictToFile(GManager* manager, std::shared_ptr<DS_Dictionary> dict, std::string filename) {
     auto now = asp::Instant::now();
 
-    async::spawn(arc::spawnBlocking<void>([dict, filename] {
+    async::spawn(arc::spawnBlocking<void>([manager, dict, filename] {
         #if defined(GEODE_IS_MACOS) || defined(GEODE_IS_IOS)
             auto str = dict->saveRootSubDictToString();
             PlatformToolbox::saveAndEncryptStringToFile(str, filename.c_str(), "/data/data/com.robtopx.geometryjump/");
         #else
             dict->saveRootSubDictToCompressedFile(filename.c_str(), true);
         #endif
-    }), [now, callback = std::move(callback)] mutable {
-        callback();
+        manager->saveFinished(true);
+        manager->m_isSaving = false;
+    }), [now] {
         log::debug("Saving took {}", now.elapsed());
     });
 }
@@ -39,8 +40,6 @@ class $modify(FAPlayLayer, PlayLayer) {
     struct Fields {
         std::shared_ptr<DS_Dictionary> m_dict = std::make_shared<DS_Dictionary>();
         int m_lastPercentage = 0;
-        std::atomic_bool m_isSaving = false;
-        std::atomic_bool m_isSavingLLM = false;
         bool m_isLoaded = false;
         bool m_didFinalSave = false;
         bool m_needsFullSave = false;
@@ -50,21 +49,11 @@ class $modify(FAPlayLayer, PlayLayer) {
      * Utils
      */
     void saveDictToFile() {
-        if(m_fields->m_isSaving) return;
         auto GM = GameManager::get();
-        GM->waitForSave(60.f);
-        GM->m_isSaving = true;
+        if(GM->m_isSaving.exchange(true)) return;
 
-        m_fields->m_isSaving = true;
         auto filename = GM->m_fileName;
-
-        ::saveDictToFile(m_fields->m_dict, filename, [selfPtr = WeakRef(this), GM] {
-            if(auto self = selfPtr.lock()) {
-                modify_cast<FAPlayLayer*>(self.data())->m_fields->m_isSaving = false;
-            }
-            GM->saveFinished(true);
-            GM->m_isSaving = false;
-        });
+        ::saveDictToFile(GM, m_fields->m_dict, filename);
     }
 
     void fullDictSave(float dt) {
@@ -72,11 +61,10 @@ class $modify(FAPlayLayer, PlayLayer) {
         m_fields->m_needsFullSave = false;
 
         auto GM = GameManager::get();
-        GM->waitForSave(60.f);
 
         log::debug("Triggering full save");
 
-        if (m_fields->m_isSaving) {
+        if(GM->m_isSaving.load()) {
             this->scheduleOnce(schedule_selector(FAPlayLayer::fullDictSave), 0.5f);
             return;
         }
@@ -94,24 +82,9 @@ class $modify(FAPlayLayer, PlayLayer) {
     }
 
     void fullSaveLLM() {
-        if(!s_saveLLM || m_fields->m_isSavingLLM) return;
+        if(!s_saveLLM) return;
 
-        m_fields->m_isSavingLLM = true;
-        auto now = asp::Instant::now();
-
-        auto LLM = LocalLevelManager::get();
-        LLM->waitForSave(60.f);
-        LLM->m_isSaving = true;
-        std::shared_ptr<DS_Dictionary> dict = std::make_shared<DS_Dictionary>();
-        LLM->encodeDataTo(dict.get());
-        LLM->didEncodeForSave();
-        ::saveDictToFile(dict, LLM->m_fileName, [selfPtr = WeakRef(this), LLM] {
-            if(auto self = selfPtr.lock()) {
-                modify_cast<FAPlayLayer*>(self.data())->m_fields->m_isSavingLLM = false;
-            }
-            LLM->saveFinished(true);
-            LLM->m_isSaving = false;
-        });
+        LocalLevelManager::get()->save(true);
     }
 
     /**
@@ -121,7 +94,7 @@ class $modify(FAPlayLayer, PlayLayer) {
     void levelComplete() {   
         PlayLayer::levelComplete();
 
-        this->scheduleOnce(schedule_selector(FAPlayLayer::fullDictSave), 10.f);
+        this->scheduleOnce(schedule_selector(FAPlayLayer::fullDictSave), 2.f);
     }
 
     void setupHasCompleted() {
@@ -132,7 +105,7 @@ class $modify(FAPlayLayer, PlayLayer) {
     }
 
     bool init(GJGameLevel* level, bool dontCreateObjects) {
-        if (!PlayLayer::init(level, dontCreateObjects)) return false;
+        if(!PlayLayer::init(level, dontCreateObjects)) return false;
         
         auto GM = GameManager::get();
         GM->encodeDataTo(m_fields->m_dict.get());
@@ -152,7 +125,7 @@ class $modify(FAPlayLayer, PlayLayer) {
         }
 
         // otherwise we only save progress relevant to the level so we don't cause lag
-        if(m_level->m_newNormalPercent2 != m_fields->m_lastPercentage && !m_fields->m_isSaving) {
+        if(m_level->m_newNormalPercent2 != m_fields->m_lastPercentage && !GameManager::get()->m_isSaving.load()) {
             auto start = asp::Instant::now();
             auto dict = m_fields->m_dict.get();
 
@@ -239,7 +212,7 @@ class $modify(FAPlayLayer, PlayLayer) {
 static bool g_shouldSkipQuickSave = false;
 class $modify(GManager) {
     bool save(bool async) {
-        if(g_shouldSkipQuickSave) return true;
+        if(g_shouldSkipQuickSave && typeinfo_cast<GameManager*>(this)) return true;
         
         return GManager::save(async);
     }
@@ -251,6 +224,7 @@ class $modify(EndLevelLayer) {
         EndLevelLayer::onMenu(sender);
         auto pl = modify_cast<FAPlayLayer*>(PlayLayer::get());
         if(pl) {
+            GameManager::get()->waitForSave(60.f);
             pl->fullDictSave(0);
         }
         g_shouldSkipQuickSave = false;
