@@ -27,7 +27,7 @@ void saveDictToFile(std::shared_ptr<DS_Dictionary> dict, std::string filename, g
             auto str = dict->saveRootSubDictToString();
             PlatformToolbox::saveAndEncryptStringToFile(str, filename.c_str(), "/data/data/com.robtopx.geometryjump/");
         #else
-            dict->saveRootSubDictToCompressedFile(filename.c_str());
+            dict->saveRootSubDictToCompressedFile(filename.c_str(), true);
         #endif
     }), [now, callback = std::move(callback)] mutable {
         callback();
@@ -51,20 +51,28 @@ class $modify(FAPlayLayer, PlayLayer) {
      */
     void saveDictToFile() {
         if(m_fields->m_isSaving) return;
+        auto GM = GameManager::get();
+        GM->waitForSave(60.f);
+        GM->m_isSaving = true;
 
         m_fields->m_isSaving = true;
-        auto filename = GameManager::get()->m_fileName;
+        auto filename = GM->m_fileName;
 
-        ::saveDictToFile(m_fields->m_dict, filename, [selfPtr = WeakRef(this)] {
+        ::saveDictToFile(m_fields->m_dict, filename, [selfPtr = WeakRef(this), GM] {
             if(auto self = selfPtr.lock()) {
                 modify_cast<FAPlayLayer*>(self.data())->m_fields->m_isSaving = false;
             }
+            GM->saveFinished(true);
+            GM->m_isSaving = false;
         });
     }
 
     void fullDictSave(float dt) {
         if(m_fields->m_didFinalSave) return;
         m_fields->m_needsFullSave = false;
+
+        auto GM = GameManager::get();
+        GM->waitForSave(60.f);
 
         log::debug("Triggering full save");
 
@@ -76,7 +84,8 @@ class $modify(FAPlayLayer, PlayLayer) {
         m_fields->m_didFinalSave = true;
         m_fields->m_dict = std::make_shared<DS_Dictionary>();
         
-        GameManager::get()->encodeDataTo(m_fields->m_dict.get());
+        GM->encodeDataTo(m_fields->m_dict.get());
+        GM->didEncodeForSave();
         saveDictToFile();
 
         if(m_level->m_levelType == GJLevelType::Editor) {
@@ -91,12 +100,17 @@ class $modify(FAPlayLayer, PlayLayer) {
         auto now = asp::Instant::now();
 
         auto LLM = LocalLevelManager::get();
+        LLM->waitForSave(60.f);
+        LLM->m_isSaving = true;
         std::shared_ptr<DS_Dictionary> dict = std::make_shared<DS_Dictionary>();
         LLM->encodeDataTo(dict.get());
-        ::saveDictToFile(dict, LLM->m_fileName, [selfPtr = WeakRef(this)] {
+        LLM->didEncodeForSave();
+        ::saveDictToFile(dict, LLM->m_fileName, [selfPtr = WeakRef(this), LLM] {
             if(auto self = selfPtr.lock()) {
                 modify_cast<FAPlayLayer*>(self.data())->m_fields->m_isSavingLLM = false;
             }
+            LLM->saveFinished(true);
+            LLM->m_isSaving = false;
         });
     }
 
@@ -117,10 +131,11 @@ class $modify(FAPlayLayer, PlayLayer) {
         m_fields->m_lastPercentage = m_level->m_newNormalPercent2;
     }
 
-    bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
-        if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
+    bool init(GJGameLevel* level, bool dontCreateObjects) {
+        if (!PlayLayer::init(level, dontCreateObjects)) return false;
         
-        GameManager::get()->encodeDataTo(m_fields->m_dict.get());
+        auto GM = GameManager::get();
+        GM->encodeDataTo(m_fields->m_dict.get());
 
         return true;
     }
@@ -144,6 +159,8 @@ class $modify(FAPlayLayer, PlayLayer) {
             auto GLM = GameLevelManager::get();
             auto GSM = GameStatsManager::get();
 
+            GSM->preSaveGameStats();
+
             dict->removeKey("GS_value");
             dict->removeKey("GS_20");
             dict->setDictForKey("GS_value", GSM->m_playerStats);
@@ -162,6 +179,8 @@ class $modify(FAPlayLayer, PlayLayer) {
                 case GJLevelType::Main: {
                     dict->removeKey("GLM_01");
                     dict->setDictForKey("GLM_01", GLM->m_mainLevels);
+                    dict->removeKey("GS_10");
+                    dict->setDictForKey("GS_10", GSM->m_mainCurrencyScores);
                     break;
                 }
                 case GJLevelType::Saved: {
@@ -182,13 +201,17 @@ class $modify(FAPlayLayer, PlayLayer) {
                     if(isGLM03) {
                         dict->removeKey("GS_7");
                         dict->setDictForKey("GS_7", GSM->m_onlineCurrencyScores);
+                        dict->removeKey("GS_9");
+                        dict->setDictForKey("GS_9", GSM->m_onlineStars);
                     } else if(isGLM10) {
                         dict->removeKey("GS_14");
                         dict->removeKey("GS_16");
                         dict->removeKey("GS_24");
+                        dict->removeKey("GS_17");
                         dict->setDictForKey("GS_14", GSM->m_challengeDiamonds);
                         dict->setDictForKey("GS_16", GSM->m_timelyCurrencyScores);
                         dict->setDictForKey("GS_24", GSM->m_timelyDiamondScores);
+                        dict->setDictForKey("GS_17", GSM->m_timelyStars);
                     } else if(isGLM16) {
                         dict->removeKey("GS_18");
                         dict->removeKey("GS_23");
@@ -215,10 +238,10 @@ class $modify(FAPlayLayer, PlayLayer) {
 // so no progress is lost
 static bool g_shouldSkipQuickSave = false;
 class $modify(GManager) {
-    void save() {
-        if(g_shouldSkipQuickSave) return;
+    bool save(bool async) {
+        if(g_shouldSkipQuickSave) return true;
         
-        GManager::save();
+        return GManager::save(async);
     }
 };
 
@@ -243,7 +266,7 @@ class $modify(EndLevelLayer) {
 };
 
 class $modify(GameManager) {
-    void completedAchievement(gd::string key) {
+    void completedAchievement(std::string key) {
         GameManager::completedAchievement(key);
 
         if(auto pl = modify_cast<FAPlayLayer*>(PlayLayer::get())) {
