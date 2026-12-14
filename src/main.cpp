@@ -260,11 +260,19 @@ class $modify(ChallengesPage) {
 };
 
 class $modify(RewardUnlockLayer) {
-    void onClose(CCObject* sender) {
-        RewardUnlockLayer::onClose(sender);
-
-        if(auto pl = modify_cast<FAPlayLayer*>(PlayLayer::get())) {
-            pl->m_fields->m_needsFullSave = true;
+    struct Fields {
+        ~Fields() {
+            if(auto pl = modify_cast<FAPlayLayer*>(PlayLayer::get())) {
+                pl->m_fields->m_needsFullSave = true;
+            }
         }
+    };
+
+    bool init(int type, RewardsPage* page) {
+        if(!RewardUnlockLayer::init(type, page)) return false;
+
+        m_fields.self();
+
+        return true;
     }
 };
